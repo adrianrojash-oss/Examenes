@@ -1445,6 +1445,7 @@
 
             if (supabaseClient) {
                 try {
+                    currentRecordImages = await Promise.all(currentRecordImages.map(uploadMed));
                     const imagesJson = JSON.stringify(currentRecordImages);
                     const pt = patients.find(x => x.id === currentPatientId);
                     if (recordId) {
@@ -1836,7 +1837,7 @@
                     updateLight();
                     const { data, error } = await supabaseClient.from('records').select('id,images').eq('disease_id', d.id);
                     if (error) throw error;
-                    for (const row of data || []) await idb.set('img:' + row.id, parseImgs(row.images));
+                    for (const row of data || []) await idb.set('img:' + row.id, await Promise.all(parseImgs(row.images).map(toLocalData)));
                 }
             } catch (e) { console.error(e); }
             finally { syncing = false; window.__syncMsg = ''; updateLight(); }
@@ -1912,7 +1913,26 @@
             const st = document.getElementById('connection-status');
             if (st && supabaseClient) st.innerText = window.__fromCache ? 'Modo fuera de línea' : !navigator.onLine ? 'Sin conexión a internet' : window.__loading ? 'Sincronizando con Supabase…' : window.__syncMsg ? 'Descargando para uso sin conexión…' : (window.__sbErr ? 'Error con Supabase (ver luz)' : 'Conectado a Supabase');
         }
-        const isPdf = u => String(u || '').startsWith('data:application/pdf');
+        const isPdf = u => { u = String(u || ''); return u.startsWith('data:application/pdf') || /\.pdf(\?|$)/i.test(u); };
+        /* ---- archivos (fotos y PDFs) en Supabase Storage, carpeta archivos-medicos; la tabla guarda solo el enlace ---- */
+        const MED_BK = 'archivos-medicos';
+        const pdfSrc = u => String(u).startsWith('data:') ? { data: dataToBytes(u) } : { url: u };
+        const medExt = m => ({ 'application/pdf': 'pdf', 'image/webp': 'webp', 'image/png': 'png', 'image/gif': 'gif' })[m] || 'jpg';
+        const blobToData = b => new Promise((ok, no) => { const r = new FileReader(); r.onload = () => ok(r.result); r.onerror = no; r.readAsDataURL(b); });
+        async function uploadMed(u) {
+            if (!String(u).startsWith('data:') || !supabaseUrl || !supabaseKey || !navigator.onLine) return u;
+            try {
+                const blob = await (await fetch(u)).blob(), type = blob.type || 'image/jpeg';
+                const hash = [...new Uint8Array(await crypto.subtle.digest('SHA-256', await blob.arrayBuffer()))].map(x => x.toString(16).padStart(2, '0')).join('');
+                const name = hash + '.' + medExt(type), base = supabaseUrl.replace(/\/+$/, '');
+                const hd = { apikey: supabaseKey, 'Content-Type': type, 'Cache-Control': '31536000' };
+                if (!supabaseKey.startsWith('sb_')) hd.Authorization = 'Bearer ' + supabaseKey;
+                const r = await fetch(base + '/storage/v1/object/' + MED_BK + '/' + name, { method: 'POST', headers: hd, body: blob });
+                if (!r.ok) { const t = await r.text().catch(() => ''); if (r.status !== 409 && !/exist|duplicate/i.test(t)) throw new Error(r.status + ' ' + t); }
+                return base + '/storage/v1/object/public/' + MED_BK + '/' + name;
+            } catch (e) { console.error('uploadMed', e); return u; }
+        }
+        async function toLocalData(u) { if (String(u).startsWith('data:')) return u; try { const r = await fetch(u); if (!r.ok) return u; return await blobToData(await r.blob()); } catch (e) { return u; } }
         function readPdf(file) {
             return new Promise((resolve, reject) => {
                 if (file.size > 3 * 1024 * 1024) return reject(new Error('"' + file.name + '" pesa más de 3 MB.'));
@@ -1943,7 +1963,7 @@
             for (const c of document.querySelectorAll('canvas.pdf-thumb:not([data-done])')) {
                 c.dataset.done = '1';
                 try {
-                    const pdf = await pdfjsLib.getDocument({ data: dataToBytes(pdfRegistry[c.dataset.pdf]) }).promise;
+                    const pdf = await pdfjsLib.getDocument(pdfSrc(pdfRegistry[c.dataset.pdf])).promise;
                     const page = await pdf.getPage(1);
                     const vp = page.getViewport({ scale: 240 / page.getViewport({ scale: 1 }).width });
                     c.width = vp.width; c.height = vp.height;
@@ -1971,7 +1991,7 @@
             m.classList.remove('hidden');
             box.innerHTML = '<p class="text-center text-slate-300 text-sm py-10"><i class="fa-solid fa-spinner fa-spin me-2"></i>Cargando PDF…</p>';
             try {
-                const pdf = await pdfjsLib.getDocument({ data: dataToBytes(u) }).promise;
+                const pdf = await pdfjsLib.getDocument(pdfSrc(u)).promise;
                 box.innerHTML = '';
                 const w = Math.min(box.clientWidth - 24, 800);
                 const dpr = Math.min(window.devicePixelRatio || 1, 2);
@@ -1989,6 +2009,7 @@
             } catch (e) { console.error(e); closePdf(); openPdfTab(u); }
         }
         function openPdfTab(u) {
+            if (!String(u).startsWith('data:')) { window.open(u, '_blank'); return; }
             try {
                 const bin = atob(u.split(',')[1]);
                 const arr = new Uint8Array(bin.length);
